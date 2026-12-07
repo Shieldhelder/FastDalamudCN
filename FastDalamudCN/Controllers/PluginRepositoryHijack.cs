@@ -16,10 +16,12 @@ internal sealed class PluginRepositoryHijack : IDisposable
     private readonly HijackedPluginRepositoryStore _pluginRepositoryStore;
 
     private readonly HttpClient _newHttpClient;
+    private readonly HttpClient _pluginManagerHttpClient;
     private readonly object? _pluginManager;
     private DateTime _nextCheckTime;
 
     private readonly Dictionary<object, HttpClient> _originalClients = new();
+    private readonly Dictionary<FieldInfo, HttpClient> _originalPluginManagerClients = new();
 
     public PluginRepositoryHijack(
         IDalamudPluginInterface pluginInterface,
@@ -34,9 +36,14 @@ internal sealed class PluginRepositoryHijack : IDisposable
         _pluginRepositoryStore = pluginRepositoryStore;
         var dalamudAssembly = pluginInterface.GetType().Assembly;
 
-        _newHttpClient = new HttpClient(httpDelegatingHandler)
+        _newHttpClient = new HttpClient(httpDelegatingHandler, disposeHandler: false)
         {
             Timeout = TimeSpan.FromSeconds(18)
+        };
+
+        _pluginManagerHttpClient = new HttpClient(httpDelegatingHandler, disposeHandler: false)
+        {
+            Timeout = TimeSpan.FromSeconds(240)
         };
 
         var dalamudService = dalamudAssembly.GetType("Dalamud.Service`1", true);
@@ -50,13 +57,20 @@ internal sealed class PluginRepositoryHijack : IDisposable
             .GetMethod("Get")
             .Invoke(null, BindingFlags.Default, null, [], null);
 
-        if (_pluginManager != null) Start();
+        if (_pluginManager != null)
+        {
+            TryHijackPluginManagerHttpClients();
+            Start();
+        }
     }
 
     public void Dispose()
     {
         _framework.Update -= Tick;
         RestoreOriginalHttpClients();
+        RestorePluginManagerHttpClients();
+        _newHttpClient.Dispose();
+        _pluginManagerHttpClient.Dispose();
     }
 
     private void Start()
@@ -177,6 +191,64 @@ internal sealed class PluginRepositoryHijack : IDisposable
         {
             _originalClients.Clear();
             _logger.LogTrace("已还原原始 HttpClient");
+        }
+    }
+
+    private void TryHijackPluginManagerHttpClients()
+    {
+        if (_pluginManager is null) return;
+
+        try
+        {
+            var fields = _pluginManager.GetType()
+                .GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+            foreach (var field in fields)
+            {
+                if (!typeof(HttpClient).IsAssignableFrom(field.FieldType))
+                {
+                    continue;
+                }
+
+                var currentClient = field.GetValue(_pluginManager) as HttpClient;
+                if (currentClient is null || ReferenceEquals(currentClient, _pluginManagerHttpClient))
+                {
+                    continue;
+                }
+
+                _originalPluginManagerClients.TryAdd(field, currentClient);
+                field.SetValue(_pluginManager, _pluginManagerHttpClient);
+                _logger.LogTrace("已接管 PluginManager.{FieldName} (原超时 {OldTimeout}s -> {NewTimeout}s)",
+                    field.Name, currentClient.Timeout.TotalSeconds, _pluginManagerHttpClient.Timeout.TotalSeconds);
+            }
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "接管 PluginManager 内部 HttpClient 失败");
+        }
+    }
+
+    private void RestorePluginManagerHttpClients()
+    {
+        if (_pluginManager is null || _originalPluginManagerClients.Count == 0) return;
+
+        try
+        {
+            foreach (var (field, originalClient) in _originalPluginManagerClients)
+            {
+                try
+                {
+                    field.SetValue(_pluginManager, originalClient);
+                }
+                catch (Exception innerEx)
+                {
+                    _logger.LogError(innerEx, "还原 PluginManager.{FieldName} 失败", field.Name);
+                }
+            }
+        }
+        finally
+        {
+            _originalPluginManagerClients.Clear();
         }
     }
 }

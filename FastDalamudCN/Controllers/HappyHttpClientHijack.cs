@@ -67,9 +67,9 @@ internal sealed class HappyHttpClientHijack : IDisposable
 
         _originalHttpClient = _sharedHttpClientField.GetValue(_happyHttpClient) as HttpClient;
 
-        var newHttpClient = new HttpClient(_httpDelegatingHandler)
+        var newHttpClient = new HttpClient(_httpDelegatingHandler, disposeHandler: false)
         {
-            Timeout = TimeSpan.FromSeconds(60)
+            Timeout = TimeSpan.FromSeconds(240)
         };
 
         _sharedHttpClientField.SetValue(_happyHttpClient, newHttpClient);
