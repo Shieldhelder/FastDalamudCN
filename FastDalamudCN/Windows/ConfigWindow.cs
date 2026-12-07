@@ -461,7 +461,10 @@ internal class ConfigWindow : Window
         ImGui.TextColored(ImGuiColors.DalamudRed, "如果你是付费购买的本插件，请立即退款并差评举报。");
         ImGui.Separator();
         ImGui.TextColored(ImGuiColors.HealerGreen, "插件主页：");
+        ImGui.TextUnformatted("原始版本");
         ImGui.TextColored(ImGuiColors.TankBlue, "https://github.com/decorwdyun/FuckDalamudCN");
+        ImGui.TextUnformatted("当前构建");
+        ImGui.TextColored(ImGuiColors.TankBlue, "https://github.com/Shieldhelder/FastDalamudCN");
         ImGui.NewLine();
 
         ImGui.Separator();
