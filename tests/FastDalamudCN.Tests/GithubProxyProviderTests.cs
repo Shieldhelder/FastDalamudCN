@@ -249,6 +249,148 @@ public class GithubProxyProviderTests
         Assert.Equal(long.MaxValue, provider.ProxyLatencies[SlowProxy]);
     }
 
+    [Theory]
+    [InlineData("coast.example.com", "https://coast.example.com/")]
+    [InlineData("https://coast.example.com", "https://coast.example.com/")]
+    [InlineData("  https://coast.example.com/  ", "https://coast.example.com/")]
+    public void TryNormalizeUserNodeAcceptsValidInputs(string raw, string expected)
+    {
+        var ok = ProxyNodeConfiguration.TryNormalizeUserNode(raw, out var normalized, out var error);
+
+        Assert.True(ok);
+        Assert.Null(error);
+        Assert.Equal(expected, normalized);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("http://coast.example.com/")]
+    [InlineData("https://coast.example.com/subpath/")]
+    [InlineData("https://coast.example.com/?a=1")]
+    public void TryNormalizeUserNodeRejectsInvalidInputs(string raw)
+    {
+        var ok = ProxyNodeConfiguration.TryNormalizeUserNode(raw, out var normalized, out var error);
+
+        Assert.False(ok);
+        Assert.Null(normalized);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Fact]
+    public async Task CustomNodeIsProbedAndDisabledBootstrapNodesAreExcluded()
+    {
+        const string customProxy = "https://private.example/";
+        var probedUrls = new List<string>();
+        var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            lock (probedUrls)
+            {
+                probedUrls.Add(request.RequestUri!.ToString());
+            }
+
+            return Task.FromResult(CreateProbeResponse());
+        });
+
+        var config = new Configuration
+        {
+            CustomProxyNodes = [customProxy],
+            DisabledProxyNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { FastProxy, SlowProxy },
+        };
+
+        using var provider = new GithubProxyProvider(
+            NullLogger<GithubProxyProvider>.Instance,
+            config,
+            new DnsResolver(NullLogger<DnsResolver>.Instance),
+            handler,
+            [FastProxy, SlowProxy],
+            startBackgroundCheck: false,
+            probeTimeout: TimeSpan.FromSeconds(2),
+            expectedSha256: ProbeSha256);
+
+        await provider.CheckProxiesAsync(force: true, refreshConfiguration: false);
+
+        Assert.Equal(customProxy, provider.SelectFastestProxy());
+        Assert.Equal([customProxy], provider.SelectMultipleFastProxies(3));
+        Assert.All(probedUrls, url => Assert.StartsWith(customProxy, url, StringComparison.Ordinal));
+
+        // 实时禁用自定义节点后立即不再被选中
+        config.DisabledProxyNodes.Add(customProxy);
+        provider.SyncConfiguredNodes();
+        Assert.Null(provider.SelectFastestProxy());
+    }
+
+    [Fact]
+    public async Task TracksNodeProbeStatusThroughNotCheckedProbingAndCompletedStates()
+    {
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSlow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpMessageHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.ToString().StartsWith(SlowProxy, StringComparison.Ordinal))
+            {
+                probeStarted.TrySetResult();
+                await releaseSlow.Task.WaitAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.BadGateway);
+            }
+
+            return CreateProbeResponse();
+        });
+
+        using var provider = new GithubProxyProvider(
+            NullLogger<GithubProxyProvider>.Instance,
+            new Configuration(),
+            new DnsResolver(NullLogger<DnsResolver>.Instance),
+            handler,
+            [FastProxy, SlowProxy],
+            startBackgroundCheck: false,
+            probeTimeout: TimeSpan.FromSeconds(2),
+            expectedSha256: ProbeSha256);
+
+        Assert.Equal(ProxyNodeProbeStatus.NotChecked, provider.GetNodeProbeStatus(FastProxy));
+        Assert.Equal(ProxyNodeProbeStatus.NotChecked, provider.GetNodeProbeStatus(SlowProxy));
+
+        var checkTask = provider.CheckProxiesAsync(force: true, refreshConfiguration: false);
+        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(ProxyNodeProbeStatus.Probing, provider.GetNodeProbeStatus(SlowProxy));
+
+        releaseSlow.TrySetResult();
+        await checkTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(ProxyNodeProbeStatus.Available, provider.GetNodeProbeStatus(FastProxy));
+        Assert.Equal(ProxyNodeProbeStatus.Unavailable, provider.GetNodeProbeStatus(SlowProxy));
+    }
+
+    [Fact]
+    public async Task DoesNotFetchRemoteNodesWhenRemoteSyncIsDisabledByDefault()
+    {
+        var requestedUrls = new List<string>();
+        var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            lock (requestedUrls)
+            {
+                requestedUrls.Add(request.RequestUri!.ToString());
+            }
+
+            return Task.FromResult(CreateProbeResponse());
+        });
+
+        using var provider = new GithubProxyProvider(
+            NullLogger<GithubProxyProvider>.Instance,
+            new Configuration(),
+            new DnsResolver(NullLogger<DnsResolver>.Instance),
+            handler,
+            [FastProxy],
+            startBackgroundCheck: false,
+            probeTimeout: TimeSpan.FromSeconds(2),
+            expectedSha256: ProbeSha256);
+
+        await provider.CheckProxiesAsync(force: true, refreshConfiguration: true);
+
+        Assert.DoesNotContain(requestedUrls, url => url.Contains(ProxyNodeConfiguration.RemoteNodesUrl, StringComparison.Ordinal));
+    }
+
     private static HttpResponseMessage CreateProbeResponse()
     {
         var content = new ByteArrayContent(ProbePayload);

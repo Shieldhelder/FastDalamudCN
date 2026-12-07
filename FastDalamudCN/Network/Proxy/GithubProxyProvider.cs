@@ -8,6 +8,14 @@ using Microsoft.Extensions.Logging;
 
 namespace FastDalamudCN.Network.Proxy;
 
+internal enum ProxyNodeProbeStatus
+{
+    NotChecked = 0,
+    Probing = 1,
+    Available = 2,
+    Unavailable = 3,
+}
+
 internal sealed class GithubProxyProvider : IDisposable
 {
     internal const string ExpectedSha256 = "1a17f2c74ee9a1c22cb0f04bee90902e0e0c5b1fa739fd3957fcee4f42365c27";
@@ -41,10 +49,12 @@ internal sealed class GithubProxyProvider : IDisposable
     private readonly object _latencyLock = new();
     private readonly object _penaltyLock = new();
     private readonly ConcurrentDictionary<string, ProxyPenaltyState> _proxyPenalties = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ProxyNodeProbeStatus> _nodeStatuses = new(StringComparer.OrdinalIgnoreCase);
 
     private volatile IReadOnlyDictionary<string, long> _proxyLatencies;
     private string[] _remoteNodes = [];
     private int _checkInProgress;
+    private int _recheckRequested;
     private volatile bool _disposed;
 
     [ActivatorUtilitiesConstructor]
@@ -52,7 +62,8 @@ internal sealed class GithubProxyProvider : IDisposable
         ILogger<GithubProxyProvider> logger,
         Configuration configuration,
         HappyEyeballsCallback happyEyeballsCallback,
-        DnsResolver dnsResolver)
+        DnsResolver dnsResolver,
+        ConfigurableHttpProxy configurableHttpProxy)
         : this(
             logger,
             configuration,
@@ -61,6 +72,7 @@ internal sealed class GithubProxyProvider : IDisposable
             {
                 AllowAutoRedirect = false,
                 UseProxy = true,
+                Proxy = configurableHttpProxy,
                 ConnectTimeout = TimeSpan.FromSeconds(3),
                 ConnectCallback = happyEyeballsCallback.ConnectCallback
             },
@@ -91,7 +103,8 @@ internal sealed class GithubProxyProvider : IDisposable
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
         _nextRandom = nextRandom ?? Random.Shared.Next;
         _probeTimeout = probeTimeout ?? DefaultProbeTimeout;
-        _proxyLatencies = _bootstrapNodes.ToDictionary(prefix => prefix, _ => long.MaxValue, StringComparer.OrdinalIgnoreCase);
+        _proxyLatencies = GetEnabledConfiguredNodes()
+            .ToDictionary(prefix => prefix, _ => long.MaxValue, StringComparer.OrdinalIgnoreCase);
 
         _httpClient = new HttpClient(handler, disposeHandler)
         {
@@ -117,6 +130,83 @@ internal sealed class GithubProxyProvider : IDisposable
     }
 
     public IReadOnlyDictionary<string, long> ProxyLatencies => _proxyLatencies;
+
+    public bool IsCheckingProxies => Volatile.Read(ref _checkInProgress) != 0;
+
+    public ProxyNodeProbeStatus GetNodeProbeStatus(string prefix)
+    {
+        if (_nodeStatuses.TryGetValue(prefix, out var status))
+        {
+            return status;
+        }
+
+        if (_proxyLatencies.TryGetValue(prefix, out var latency) && latency < MaxProxyLatencyMs)
+        {
+            return ProxyNodeProbeStatus.Available;
+        }
+
+        return ProxyNodeProbeStatus.NotChecked;
+    }
+
+    public IReadOnlyList<string> GetAllKnownNodes()
+    {
+        var remoteNodes = _configuration.EnableRemoteProxyNodes ? _remoteNodes : [];
+        return GetNormalizedCustomNodes()
+            .Concat(_bootstrapNodes)
+            .Concat(remoteNodes)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    public bool IsNodeEnabled(string prefix)
+    {
+        return _configuration.DisabledProxyNodes is null ||
+               !_configuration.DisabledProxyNodes.Contains(prefix, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public void SyncConfiguredNodes()
+    {
+        var enabledNodes = GetEnabledConfiguredNodes();
+        lock (_latencyLock)
+        {
+            var current = _proxyLatencies;
+            var updated = enabledNodes.ToDictionary(
+                prefix => prefix,
+                prefix => current.TryGetValue(prefix, out var latency) ? latency : long.MaxValue,
+                StringComparer.OrdinalIgnoreCase);
+            _proxyLatencies = updated;
+        }
+
+        var knownSet = GetAllKnownNodes().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var key in _nodeStatuses.Keys)
+        {
+            if (!knownSet.Contains(key))
+            {
+                _nodeStatuses.TryRemove(key, out _);
+            }
+        }
+    }
+
+    private string[] GetNormalizedCustomNodes()
+    {
+        if (_configuration.CustomProxyNodes is null || _configuration.CustomProxyNodes.Count == 0)
+        {
+            return [];
+        }
+
+        return _configuration.CustomProxyNodes
+            .Select(ProxyNodeConfiguration.NormalizePrefix)
+            .OfType<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    private string[] GetEnabledConfiguredNodes()
+    {
+        return GetAllKnownNodes()
+            .Where(IsNodeEnabled)
+            .ToArray();
+    }
 
     public void Dispose()
     {
@@ -251,23 +341,47 @@ internal sealed class GithubProxyProvider : IDisposable
         bool refreshConfiguration = false,
         CancellationToken cancellationToken = default)
     {
-        if (_disposed || (!_configuration.EnableFastGithub && !force) ||
-            Interlocked.Exchange(ref _checkInProgress, 1) != 0)
+        if (_disposed || (!_configuration.EnableFastGithub && !force))
         {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _checkInProgress, 1) != 0)
+        {
+            if (force)
+            {
+                Interlocked.Exchange(ref _recheckRequested, 1);
+            }
+
             return;
         }
 
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var knownNodes = _bootstrapNodes.Concat(_remoteNodes).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            _logger.LogTrace("[Proxy] 开始检测代理池 | 节点数={Count}, 刷新远端={RefreshConfig}",
-                knownNodes.Length, refreshConfiguration);
+            var customNodes = GetNormalizedCustomNodes();
+            var activeRemoteNodes = _configuration.EnableRemoteProxyNodes ? _remoteNodes : [];
+            var knownNodes = customNodes
+                .Concat(_bootstrapNodes)
+                .Concat(activeRemoteNodes)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(IsNodeEnabled)
+                .ToArray();
+            _logger.LogTrace("[Proxy] 开始检测代理池 | 已启用节点数={Count}, 刷新远端={RefreshConfig}",
+                knownNodes.Length, refreshConfiguration && _configuration.EnableRemoteProxyNodes);
 
-            var measured = await MeasureNodesAsync(knownNodes, PublishIncrementalLatency, cancellationToken);
+            SyncConfiguredNodes();
+            foreach (var node in knownNodes)
+            {
+                _nodeStatuses[node] = ProxyNodeProbeStatus.Probing;
+            }
+
+            var measured = knownNodes.Length > 0
+                ? await MeasureNodesAsync(knownNodes, PublishIncrementalLatency, cancellationToken)
+                : new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             UpdateProxyLatencies(measured);
 
-            if (!refreshConfiguration || _disposed)
+            if (!refreshConfiguration || !_configuration.EnableRemoteProxyNodes || _disposed)
             {
                 return;
             }
@@ -278,11 +392,18 @@ internal sealed class GithubProxyProvider : IDisposable
                 return;
             }
 
-            var newNodes = remoteNodes.Where(prefix => !measured.ContainsKey(prefix)).ToArray();
+            var newNodes = remoteNodes
+                .Where(prefix => IsNodeEnabled(prefix) && !measured.ContainsKey(prefix))
+                .ToArray();
             if (newNodes.Length > 0)
             {
                 _logger.LogTrace("[Proxy] 发现 {Count} 个新远端节点，开始测速", newNodes.Length);
-                foreach (var (prefix, latency) in await MeasureNodesAsync(newNodes, null, cancellationToken))
+                foreach (var node in newNodes)
+                {
+                    _nodeStatuses[node] = ProxyNodeProbeStatus.Probing;
+                }
+
+                foreach (var (prefix, latency) in await MeasureNodesAsync(newNodes, PublishIncrementalLatency, cancellationToken))
                 {
                     measured[prefix] = latency;
                 }
@@ -298,6 +419,12 @@ internal sealed class GithubProxyProvider : IDisposable
         finally
         {
             Volatile.Write(ref _checkInProgress, 0);
+        }
+
+        if (!_disposed && !cancellationToken.IsCancellationRequested &&
+            Interlocked.Exchange(ref _recheckRequested, 0) != 0)
+        {
+            await CheckProxiesAsync(force: true, refreshConfiguration: false, cancellationToken);
         }
     }
 
@@ -419,7 +546,9 @@ internal sealed class GithubProxyProvider : IDisposable
 
         foreach (var node in _proxyLatencies)
         {
-            if (node.Value >= MaxProxyLatencyMs || excluded?.Contains(node.Key) == true)
+            if (node.Value >= MaxProxyLatencyMs ||
+                !IsNodeEnabled(node.Key) ||
+                excluded?.Contains(node.Key) == true)
             {
                 continue;
             }
@@ -453,11 +582,18 @@ internal sealed class GithubProxyProvider : IDisposable
 
     private void PublishIncrementalLatency(string prefix, long latency)
     {
-        if (_disposed || latency >= MaxProxyLatencyMs)
+        if (_disposed)
         {
             return;
         }
 
+        if (latency >= MaxProxyLatencyMs)
+        {
+            _nodeStatuses[prefix] = ProxyNodeProbeStatus.Unavailable;
+            return;
+        }
+
+        _nodeStatuses[prefix] = ProxyNodeProbeStatus.Available;
         ClearProxyPenalty(prefix);
 
         lock (_latencyLock)
@@ -480,8 +616,15 @@ internal sealed class GithubProxyProvider : IDisposable
 
     private void UpdateProxyLatencies(IReadOnlyDictionary<string, long> measured)
     {
-        var usingRemote = _remoteNodes.Any(prefix => measured.TryGetValue(prefix, out var latency) && latency < MaxProxyLatencyMs);
-        var activeNodes = usingRemote ? _remoteNodes : _bootstrapNodes;
+        var customNodes = GetNormalizedCustomNodes();
+        var usingRemote = _configuration.EnableRemoteProxyNodes &&
+                          _remoteNodes.Any(prefix => measured.TryGetValue(prefix, out var latency) && latency < MaxProxyLatencyMs);
+        var activeNodes = customNodes
+            .Concat(_bootstrapNodes)
+            .Concat(usingRemote ? _remoteNodes : [])
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(IsNodeEnabled)
+            .ToArray();
 
         Dictionary<string, long> snapshot;
         lock (_latencyLock)

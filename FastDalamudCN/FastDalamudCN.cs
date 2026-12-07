@@ -56,6 +56,7 @@ public sealed class FastDalamudCN : IDalamudPlugin
             serviceCollection.AddSingleton<IDohDnsClient, DohDnsClient>();
             serviceCollection.AddSingleton<DnsResolver>();
             serviceCollection.AddSingleton<HappyEyeballsCallback>();
+            serviceCollection.AddSingleton<ConfigurableHttpProxy>();
 
             serviceCollection.AddSingleton<GithubProxyProvider>();
             serviceCollection.AddSingleton<ProxyStatistics>();

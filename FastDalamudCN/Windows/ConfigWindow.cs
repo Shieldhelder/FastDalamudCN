@@ -22,6 +22,10 @@ internal class ConfigWindow : Window
     private readonly DnsResolver _dnsResolver;
 
     private DateTime _lastCanCheckTime = DateTime.MinValue;
+    private string _customHttpProxyInput;
+    private string? _proxyConfigError;
+    private string _customNodeInput = string.Empty;
+    private string? _customNodeError;
 
     public ConfigWindow(
         IDalamudPluginInterface pluginInterface,
@@ -38,6 +42,7 @@ internal class ConfigWindow : Window
         _proxyStatistics = proxyStatistics;
         _httpCacheService = httpCacheService;
         _dnsResolver = dnsResolver;
+        _customHttpProxyInput = _configuration.CustomHttpProxyUrl ?? string.Empty;
         Flags = ImGuiWindowFlags.AlwaysAutoResize;
         SizeCondition = ImGuiCond.Always;
     }
@@ -131,14 +136,7 @@ internal class ConfigWindow : Window
         ImGui.SameLine();
         ImGuiComponents.HelpMarker("Github 仓库缓存15分钟，其他仓库5分钟，缓存只会被使用4次\n开启后在短时间内重复打开插件管理器将无需等待（推荐开启）");
 
-        var alwaysTrue = true;
-        using (ImRaii.Disabled(alwaysTrue))
-        {
-            ImGui.Checkbox("优化 Dalamud 识别系统代理的行为", ref alwaysTrue);
-        }
-
-        ImGuiComponents.HelpMarker($"将忽略卫月本体的代理配置，转为固定使用系统代理{Environment.NewLine}"
-                                   + "这将解决卫月本体偶尔无法识别系统代理导致无法加载插件列表的问题");
+        DrawProxyModeSettings();
 
 
         var statistics = _proxyStatistics.Current;
@@ -174,31 +172,271 @@ internal class ConfigWindow : Window
     
         ImGui.Separator();
 
-        if (ImGui.CollapsingHeader("Debug###FastDalamudCN-Debug"))
+        if (ImGui.CollapsingHeader("GitHub 加速节点###FastDalamudCN-Debug", ImGuiTreeNodeFlags.DefaultOpen))
         {
-            ImGui.Text("以下代理中任意一个可用即可");
-            ImGui.BeginDisabled(_lastCanCheckTime > DateTime.Now);
+            DrawProxyNodesSection();
+        }
+    }
 
-            var buttonText = "立即测速";
-            if (_lastCanCheckTime > DateTime.Now)
-                buttonText = $"休息一下吧, 还需等待 {(_lastCanCheckTime - DateTime.Now).Seconds} 秒";
+    private void DrawProxyNodesSection()
+    {
+        ImGui.TextUnformatted("勾选要使用的加速节点，也可添加自定义加速地址：");
+        ImGui.SameLine();
+        ImGuiComponents.HelpMarker(
+            $"已勾选的节点会自动测速并择优使用；取消勾选默认节点即可仅使用你添加的私有节点。{Environment.NewLine}" +
+            $"自定义节点支持输入域名或完整 HTTPS 地址（如 https://example.com/）。");
 
-            if (ImGui.Button(buttonText))
-            {
+        ImGui.SetNextItemWidth(260f);
+        var submitted = ImGui.InputTextWithHint(
+            "##CustomProxyNodeInput",
+            "https://example.com/",
+            ref _customNodeInput,
+            256,
+            ImGuiInputTextFlags.EnterReturnsTrue);
+
+        ImGui.SameLine();
+        if (ImGui.Button("添加节点") || submitted)
+        {
+            TryAddCustomProxyNode();
+        }
+
+        ImGui.SameLine();
+        ImGui.BeginDisabled(_lastCanCheckTime > DateTime.Now);
+        var buttonText = _lastCanCheckTime > DateTime.Now
+            ? $"冷却中 ({(_lastCanCheckTime - DateTime.Now).Seconds}s)"
+            : "立即测速";
+        if (ImGui.Button(buttonText))
+        {
 #if !DEBUG
-                _lastCanCheckTime = DateTime.Now.AddSeconds(20);
+            _lastCanCheckTime = DateTime.Now.AddSeconds(20);
 #endif
-                _ = _proxyProvider.CheckProxiesAsync(refreshConfiguration: true);
+            _ = _proxyProvider.CheckProxiesAsync(force: true, refreshConfiguration: true);
+        }
+        ImGui.EndDisabled();
+
+        if (!string.IsNullOrEmpty(_customNodeError))
+        {
+            ImGui.TextColored(ImGuiColors.DalamudRed, _customNodeError);
+        }
+
+        var enableRemoteProxyNodes = _configuration.EnableRemoteProxyNodes;
+        if (ImGui.Checkbox("自动拉取原作者远端节点列表", ref enableRemoteProxyNodes))
+        {
+            _configuration.EnableRemoteProxyNodes = enableRemoteProxyNodes;
+            _httpCacheService.ClearCache();
+            _proxyProvider.SyncConfiguredNodes();
+            Save();
+            if (enableRemoteProxyNodes)
+            {
+                _ = _proxyProvider.CheckProxiesAsync(force: true, refreshConfiguration: true);
+            }
+        }
+
+        ImGui.SameLine();
+        ImGuiComponents.HelpMarker("默认关闭，避免占用原作者远端节点资源。开启后会将原作者仓库的节点列表追加到下方。");
+
+        ImGui.Separator();
+
+        var knownNodes = _proxyProvider.GetAllKnownNodes();
+        var latencies = _proxyProvider.ProxyLatencies;
+        string? nodeToRemove = null;
+
+        for (var i = 0; i < knownNodes.Count; i++)
+        {
+            var node = knownNodes[i];
+            var isCustom = _configuration.CustomProxyNodes.Contains(node, StringComparer.OrdinalIgnoreCase);
+            var enabled = _proxyProvider.IsNodeEnabled(node);
+
+            if (ImGui.Checkbox($"##ProxyNodeEnabled_{i}", ref enabled))
+            {
+                SetProxyNodeEnabled(node, enabled);
             }
 
-            ImGui.EndDisabled();
-            ImGui.Separator();
-            foreach (var (domain, latency) in _proxyProvider.ProxyLatencies.OrderBy(kvp => kvp.Value))
-                if (latency > 1000 * 30)
-                    ImGui.TextColored(ImGuiColors.DalamudRed, $"{domain}: 完全无法访问");
-                else
-                    ImGui.Text($"{domain}: {latency}毫秒（往返RTT）");
+            ImGui.SameLine();
+            if (!enabled)
+            {
+                ImGui.TextColored(ImGuiColors.DalamudGrey, $"{node}（已禁用）");
+            }
+            else
+            {
+                var status = _proxyProvider.GetNodeProbeStatus(node);
+                switch (status)
+                {
+                    case ProxyNodeProbeStatus.Probing:
+                        ImGui.TextColored(ImGuiColors.DalamudYellow, $"{node}：测速中...");
+                        break;
+                    case ProxyNodeProbeStatus.NotChecked:
+                        ImGui.TextColored(ImGuiColors.DalamudGrey, $"{node}：等待测速");
+                        break;
+                    case ProxyNodeProbeStatus.Available when latencies.TryGetValue(node, out var latency) &&
+                                                           latency < GithubProxyProvider.MaxProxyLatencyMs:
+                        ImGui.TextUnformatted($"{node}：{latency}ms");
+                        break;
+                    default:
+                        ImGui.TextColored(ImGuiColors.DalamudRed, $"{node}：不可用");
+                        break;
+                }
+            }
+
+            if (isCustom)
+            {
+                ImGui.SameLine();
+                ImGui.TextColored(ImGuiColors.TankBlue, "[自定义]");
+                ImGui.SameLine();
+                if (ImGui.SmallButton($"删除##DeleteProxyNode_{i}"))
+                {
+                    nodeToRemove = node;
+                }
+            }
         }
+
+        if (nodeToRemove is not null)
+        {
+            RemoveCustomProxyNode(nodeToRemove);
+        }
+    }
+
+    private void TryAddCustomProxyNode()
+    {
+        if (!ProxyNodeConfiguration.TryNormalizeUserNode(_customNodeInput, out var normalized, out var error))
+        {
+            _customNodeError = error;
+            return;
+        }
+
+        var existingKnown = _proxyProvider.GetAllKnownNodes();
+        if (existingKnown.Contains(normalized!, StringComparer.OrdinalIgnoreCase))
+        {
+            _customNodeError = "该加速节点已在列表中";
+            return;
+        }
+
+        _configuration.CustomProxyNodes.Add(normalized!);
+        _configuration.DisabledProxyNodes.Remove(normalized!);
+        _customNodeInput = string.Empty;
+        _customNodeError = null;
+        ApplyProxyNodesChange(triggerProbe: true);
+    }
+
+    private void SetProxyNodeEnabled(string node, bool enabled)
+    {
+        if (enabled)
+        {
+            _configuration.DisabledProxyNodes.Remove(node);
+        }
+        else
+        {
+            _configuration.DisabledProxyNodes.Add(node);
+        }
+
+        ApplyProxyNodesChange(triggerProbe: enabled);
+    }
+
+    private void RemoveCustomProxyNode(string node)
+    {
+        _configuration.CustomProxyNodes.RemoveAll(n => string.Equals(n, node, StringComparison.OrdinalIgnoreCase));
+        _configuration.DisabledProxyNodes.Remove(node);
+        ApplyProxyNodesChange(triggerProbe: false);
+    }
+
+    private void ApplyProxyNodesChange(bool triggerProbe)
+    {
+        _httpCacheService.ClearCache();
+        _proxyProvider.SyncConfiguredNodes();
+        Save();
+        if (triggerProbe)
+        {
+            _ = _proxyProvider.CheckProxiesAsync(force: true);
+        }
+    }
+
+    private void DrawProxyModeSettings()
+    {
+        ImGui.Separator();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("代理设置：");
+        ImGui.SameLine();
+
+        var isSystemMode = _configuration.ProxyMode == NetworkProxyMode.System;
+        if (ImGui.RadioButton("自动识别系统代理", isSystemMode) && !isSystemMode)
+        {
+            _configuration.ProxyMode = NetworkProxyMode.System;
+            _proxyConfigError = null;
+            ApplyProxySettingsChange();
+        }
+
+        ImGui.SameLine();
+
+        var isCustomHttpMode = _configuration.ProxyMode == NetworkProxyMode.CustomHttp;
+        if (ImGui.RadioButton("自定义 HTTP 本地代理", isCustomHttpMode) && !isCustomHttpMode)
+        {
+            _configuration.ProxyMode = NetworkProxyMode.CustomHttp;
+            _customHttpProxyInput = _configuration.CustomHttpProxyUrl ?? string.Empty;
+            if (ConfigurableHttpProxy.TryNormalizeHttpProxyUri(_customHttpProxyInput, out var normalizedUri, out var error))
+            {
+                _configuration.CustomHttpProxyUrl = normalizedUri!.ToString().TrimEnd('/');
+                _customHttpProxyInput = _configuration.CustomHttpProxyUrl;
+                _proxyConfigError = null;
+            }
+            else
+            {
+                _proxyConfigError = error;
+            }
+
+            ApplyProxySettingsChange();
+        }
+
+        ImGui.SameLine();
+        ImGuiComponents.HelpMarker(
+            $"将忽略卫月本体的代理配置，默认自动识别系统代理。{Environment.NewLine}" +
+            $"也可切换为自定义 HTTP 本地代理（例如 http://127.0.0.1:7890），无需开启系统全局代理即可生效。");
+
+        if (_configuration.ProxyMode == NetworkProxyMode.CustomHttp)
+        {
+            ImGui.SetNextItemWidth(240f);
+            var submitted = ImGui.InputTextWithHint(
+                "##CustomHttpProxyUrl",
+                "http://127.0.0.1:7890",
+                ref _customHttpProxyInput,
+                256,
+                ImGuiInputTextFlags.EnterReturnsTrue);
+
+            ImGui.SameLine();
+            if (ImGui.Button("应用") || submitted)
+            {
+                if (ConfigurableHttpProxy.TryNormalizeHttpProxyUri(_customHttpProxyInput, out var normalizedUri, out var error))
+                {
+                    var normalizedText = normalizedUri!.ToString().TrimEnd('/');
+                    _configuration.CustomHttpProxyUrl = normalizedText;
+                    _customHttpProxyInput = normalizedText;
+                    _proxyConfigError = null;
+                    ApplyProxySettingsChange();
+                }
+                else
+                {
+                    _proxyConfigError = error;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(_proxyConfigError))
+            {
+                ImGui.TextColored(ImGuiColors.DalamudRed, _proxyConfigError);
+            }
+            else if (ConfigurableHttpProxy.TryNormalizeHttpProxyUri(_configuration.CustomHttpProxyUrl, out var activeUri, out _))
+            {
+                ImGui.TextColored(ImGuiColors.HealerGreen, $"当前生效：{activeUri!.ToString().TrimEnd('/')}");
+            }
+        }
+
+        ImGui.Separator();
+    }
+
+    private void ApplyProxySettingsChange()
+    {
+        _httpCacheService.ClearCache();
+        _dnsResolver.ClearCache();
+        Save();
+        _ = _proxyProvider.CheckProxiesAsync(force: true);
     }
 
     private void DrawAboutTab()

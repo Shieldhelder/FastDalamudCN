@@ -36,7 +36,8 @@ internal sealed class
         IRequestExecutor requestExecutor,
         HappyEyeballsCallback happyEyeballsCallback,
         HijackedPluginRepositoryStore pluginRepositoryStore,
-        DnsResolver dnsResolver)
+        DnsResolver dnsResolver,
+        ConfigurableHttpProxy configurableHttpProxy)
     {
         _logger = logger;
         _dalamudVersionProvider = dalamudVersionProvider;
@@ -51,6 +52,7 @@ internal sealed class
         InnerHandler = new SocketsHttpHandler
         {
             UseProxy = true,
+            Proxy = configurableHttpProxy,
             ConnectTimeout = TimeSpan.FromSeconds(8),
             MaxConnectionsPerServer = 50,
             EnableMultipleHttp2Connections = true,
