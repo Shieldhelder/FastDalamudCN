@@ -90,6 +90,11 @@ internal sealed class ConfigurableHttpProxy : IWebProxy
 
     private IWebProxy? GetActiveProxy()
     {
+        if (_configuration.ProxyMode == NetworkProxyMode.Direct)
+        {
+            return null;
+        }
+
         if (_configuration.ProxyMode != NetworkProxyMode.CustomHttp)
         {
             return _systemProxyProvider();

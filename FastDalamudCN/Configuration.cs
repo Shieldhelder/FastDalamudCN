@@ -6,6 +6,7 @@ public enum NetworkProxyMode
 {
     System = 0,
     CustomHttp = 1,
+    Direct = 2,
 }
 
 public sealed class Configuration : IPluginConfiguration

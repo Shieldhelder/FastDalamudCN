@@ -63,5 +63,9 @@ public class ConfigurableHttpProxyTests
         config.CustomHttpProxyUrl = "invalid-proxy";
         Assert.True(proxy.IsBypassed(destination));
         Assert.Null(proxy.GetProxy(destination));
+
+        config.ProxyMode = NetworkProxyMode.Direct;
+        Assert.True(proxy.IsBypassed(destination));
+        Assert.Null(proxy.GetProxy(destination));
     }
 }

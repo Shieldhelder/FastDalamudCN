@@ -358,7 +358,7 @@ internal class ConfigWindow : Window
         ImGui.SameLine();
 
         var isSystemMode = _configuration.ProxyMode == NetworkProxyMode.System;
-        if (ImGui.RadioButton("自动识别系统代理", isSystemMode) && !isSystemMode)
+        if (ImGui.RadioButton("自动识别", isSystemMode) && !isSystemMode)
         {
             _configuration.ProxyMode = NetworkProxyMode.System;
             _proxyConfigError = null;
@@ -368,7 +368,7 @@ internal class ConfigWindow : Window
         ImGui.SameLine();
 
         var isCustomHttpMode = _configuration.ProxyMode == NetworkProxyMode.CustomHttp;
-        if (ImGui.RadioButton("自定义 HTTP 本地代理", isCustomHttpMode) && !isCustomHttpMode)
+        if (ImGui.RadioButton("自定义 HTTP", isCustomHttpMode) && !isCustomHttpMode)
         {
             _configuration.ProxyMode = NetworkProxyMode.CustomHttp;
             _customHttpProxyInput = _configuration.CustomHttpProxyUrl ?? string.Empty;
@@ -387,9 +387,21 @@ internal class ConfigWindow : Window
         }
 
         ImGui.SameLine();
+
+        var isDirectMode = _configuration.ProxyMode == NetworkProxyMode.Direct;
+        if (ImGui.RadioButton("直连", isDirectMode) && !isDirectMode)
+        {
+            _configuration.ProxyMode = NetworkProxyMode.Direct;
+            _proxyConfigError = null;
+            ApplyProxySettingsChange();
+        }
+
+        ImGui.SameLine();
         ImGuiComponents.HelpMarker(
-            $"将忽略卫月本体的代理配置，默认自动识别系统代理。{Environment.NewLine}" +
-            $"也可切换为自定义 HTTP 本地代理（例如 http://127.0.0.1:7890），无需开启系统全局代理即可生效。");
+            $"将忽略卫月本体的代理配置：{Environment.NewLine}" +
+            $"- 自动识别：自动跟随 Windows 系统代理{Environment.NewLine}" +
+            $"- 自定义 HTTP：使用手动指定的本地 HTTP 代理（如 http://127.0.0.1:7890）{Environment.NewLine}" +
+            $"- 直连：忽略系统代理，强制直接连接网络");
 
         if (_configuration.ProxyMode == NetworkProxyMode.CustomHttp)
         {
